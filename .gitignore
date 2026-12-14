@@ -1,0 +1,6 @@
+config.json
+seen_cars.json
+watcher.log
+__pycache__/
+*.pyc
+.env

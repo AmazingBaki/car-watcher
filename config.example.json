@@ -1,0 +1,22 @@
+{
+  "telegram_bot_token": "YOUR_BOT_TOKEN_HERE",
+  "telegram_chat_id": "YOUR_CHAT_ID_HERE",
+  "price_from": 200000,
+  "price_to": 260000,
+  "year_from": 2000,
+  "makes": [
+    "Toyota",
+    "Honda",
+    "Nissan",
+    "Mazda",
+    "Mitsubishi",
+    "Subaru",
+    "Suzuki",
+    "Daihatsu"
+  ],
+  "check_mashina": true,
+  "check_lalafo": true,
+  "interval_minutes": 30,
+  "max_initial_notifications": 10,
+  "paused": false
+}
