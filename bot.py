@@ -109,18 +109,17 @@ def run_manual_check(token: str, chat_id: str) -> None:
         res = run_check(dry_run=False, force=True)
         sent_new = res.get("sent", 0)
         sent_drops = res.get("sent_drops", 0)
-        if sent_new > 0 or sent_drops > 0:
-            send_telegram(
-                token,
-                chat_id,
-                f"✅ Проверка завершена: просмотрено {res['scanned']} авто, новых — {sent_new}, снижений цены — {sent_drops}.",
-            )
-        else:
-            send_telegram(
-                token,
-                chat_id,
-                f"✅ Проверка завершена: просмотрено {res['scanned']} авто, новых объявлений и снижений цены пока нет.",
-            )
+        summary = (
+            f"✅ <b>Проверка завершена:</b>\n"
+            f"• Mashina.kg (авто): {res.get('mashina_count', 0)}\n"
+            f"• Lalafo (авто): {res.get('lalafo_cars_count', 0)}\n"
+            f"• Lalafo (товары и квартиры): {res.get('watches_count', 0)}\n"
+            f"Новых отправлено: <b>{sent_new}</b> | Снижений цены: <b>{sent_drops}</b>"
+        )
+        errs = res.get("errors") or []
+        if errs:
+            summary += "\n⚠️ Ошибки:\n" + "\n".join(f"• {e}" for e in errs[:4])
+        send_telegram(token, chat_id, summary)
     except Exception as e:
         log(f"Ошибка ручной проверки: {e}")
         send_telegram(token, chat_id, f"⚠️ Ошибка при проверке: {e}")
@@ -270,6 +269,7 @@ def handle_command(token: str, chat_id: str, text: str) -> None:
             watches.append(
                 {
                     "query": "Квартиры (аренда)",
+                    "category_id": 2043,
                     "category_path": "/kyrgyzstan/kvartiry/arenda-kvartir/dolgosrochnaya-arenda-kvartir",
                     "price_from": p_from,
                     "price_to": p_to,

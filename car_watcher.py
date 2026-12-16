@@ -61,6 +61,19 @@ def fetch_text(url: str, timeout: int = 25) -> str:
     raise last_err
 
 
+LALAFO_API_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "ru-RU,ru;q=0.9",
+    "device": "pc",
+    "language": "ru_RU",
+    "country-id": "12",
+}
+
 DEFAULT_CONFIG = {
     "telegram_bot_token": "",
     "telegram_chat_id": "",
@@ -85,18 +98,11 @@ DEFAULT_CONFIG = {
     "min_price_drop_kgs": 5000,
     "watches": [
         {"query": "iPhone", "price_from": 15000, "price_to": 50000, "currency": "KGS", "icon": "📱", "min_drop": 2000},
-        {
-            "query": "Ноутбуки",
-            "category_path": "/kyrgyzstan/kompyutery/noutbuki",
-            "price_from": 15000,
-            "price_to": 50000,
-            "currency": "KGS",
-            "icon": "💻",
-            "min_drop": 3000,
-        },
+        {"query": "ноутбук", "price_from": 15000, "price_to": 50000, "currency": "KGS", "icon": "💻", "min_drop": 3000},
         {"query": "PS5", "price_from": 20000, "price_to": 55000, "currency": "KGS", "icon": "🎮", "min_drop": 2000},
         {
             "query": "Квартиры (аренда)",
+            "category_id": 2043,
             "category_path": "/kyrgyzstan/kvartiry/arenda-kvartir/dolgosrochnaya-arenda-kvartir",
             "price_from": 15000,
             "price_to": 35000,
@@ -294,7 +300,24 @@ def extract_year_from_text(text: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-def fetch_lalafo(cfg: dict) -> list[dict]:
+def fetch_lalafo_api(params: dict, timeout: int = 20) -> list[dict]:
+    qs = urllib.parse.urlencode(params)
+    url = f"https://lalafo.kg/api/search/v3/feed/search?{qs}"
+    last_err = None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers=LALAFO_API_HEADERS)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                return data.get("items") or []
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                time.sleep(1.0)
+    raise last_err
+
+
+def fetch_lalafo(cfg: dict, errors: list[str] | None = None) -> list[dict]:
     makes = cfg.get("makes", [])
     price_from = cfg.get("price_from", 200000)
     price_to = cfg.get("price_to", 260000)
@@ -303,83 +326,60 @@ def fetch_lalafo(cfg: dict) -> list[dict]:
     results = []
     seen_ids = set()
 
-    for make in makes:
-        slug = LALAFO_BRAND_SLUGS.get(make.lower())
-        if not slug:
-            continue
-        url = (
-            f"https://lalafo.kg/kyrgyzstan/avtomobili-s-probegom/prodazha-avtomobiley/{slug}"
-            f"?price[from]={price_from}&price[to]={price_to}&currency=KGS"
+    try:
+        items = fetch_lalafo_api(
+            {
+                "category_id": 1502,
+                "price[from]": price_from,
+                "price[to]": price_to,
+                "currency": "KGS",
+                "per-page": 50,
+            }
         )
-        try:
-            page_html = fetch_text(url)
-        except Exception as e:
-            log(f"Lalafo fetch error ({make}): {e}")
+    except Exception as e:
+        log(f"Lalafo API error (авто): {e}")
+        if errors is not None:
+            errors.append(f"Lalafo авто: {e}")
+        return results
+
+    for it in items:
+        ad_id = str(it.get("id", ""))
+        if not ad_id or ad_id in seen_ids:
+            continue
+        seen_ids.add(ad_id)
+
+        currency = (it.get("currency") or "KGS").upper()
+        price = it.get("price")
+        if currency != "KGS" or price is None:
+            continue
+        if not (price_from <= price <= price_to):
             continue
 
-        m = re.search(
-            r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
-            page_html,
-            re.S,
+        title = it.get("title", "")
+        if not matches_makes(title, makes):
+            continue
+        year_val = extract_year_from_text(title)
+        if year_val and year_val < year_from:
+            continue
+
+        ad_url = it.get("url", "")
+        if ad_url.startswith("/"):
+            ad_url = "https://lalafo.kg" + ad_url
+
+        results.append(
+            {
+                "key": f"lalafo:{ad_id}",
+                "source": "Lalafo",
+                "title": title,
+                "year": str(year_val) if year_val else "",
+                "price_kgs": int(price),
+                "price_usd": None,
+                "city": it.get("city", ""),
+                "specs": "",
+                "description": "",
+                "url": ad_url or "https://lalafo.kg/kyrgyzstan/avtomobili-s-probegom",
+            }
         )
-        if not m:
-            continue
-
-        try:
-            data = json.loads(m.group(1))
-            queries = data["props"]["pageProps"]["dehydratedState"]["queries"]
-        except Exception as e:
-            log(f"Lalafo parse error ({make}): {e}")
-            continue
-
-        items = []
-        for q in queries:
-            qd = q.get("state", {}).get("data")
-            if isinstance(qd, dict) and "pages" in qd:
-                pages = qd.get("pages") or []
-                if pages and isinstance(pages[0], dict) and isinstance(pages[0].get("items"), list):
-                    items = pages[0]["items"]
-                    break
-
-        for it in items:
-            ad_id = str(it.get("id", ""))
-            if not ad_id or ad_id in seen_ids:
-                continue
-            seen_ids.add(ad_id)
-
-            currency = it.get("currency", "KGS")
-            price = it.get("price")
-            if currency != "KGS" or price is None:
-                continue
-            if not (price_from <= price <= price_to):
-                continue
-
-            title = it.get("title", "")
-            if not matches_makes(title, makes):
-                continue
-            year_val = extract_year_from_text(title)
-            if year_val and year_val < year_from:
-                continue
-
-            ad_url = it.get("url", "")
-            if ad_url.startswith("/"):
-                ad_url = "https://lalafo.kg" + ad_url
-
-            results.append(
-                {
-                    "key": f"lalafo:{ad_id}",
-                    "source": "Lalafo",
-                    "title": title,
-                    "year": str(year_val) if year_val else "",
-                    "price_kgs": int(price),
-                    "price_usd": None,
-                    "city": it.get("city", ""),
-                    "specs": "",
-                    "description": "",
-                    "url": ad_url or url,
-                }
-            )
-        time.sleep(0.6)
 
     return results
 
@@ -401,7 +401,7 @@ def pick_watch_icon(query: str) -> str:
     return "🔎"
 
 
-def fetch_lalafo_watches(cfg: dict) -> list[dict]:
+def fetch_lalafo_watches(cfg: dict, errors: list[str] | None = None) -> list[dict]:
     watches = cfg.get("watches") or []
     results = []
     seen_ids = set()
@@ -409,7 +409,8 @@ def fetch_lalafo_watches(cfg: dict) -> list[dict]:
     for w in watches:
         query = (w.get("query") or "").strip()
         cat_path = (w.get("category_path") or "").strip()
-        if not query and not cat_path:
+        cat_id = w.get("category_id")
+        if not query and not cat_path and not cat_id:
             continue
         p_from = int(w.get("price_from", 0))
         p_to = int(w.get("price_to", 0))
@@ -417,46 +418,53 @@ def fetch_lalafo_watches(cfg: dict) -> list[dict]:
         icon = w.get("icon") or pick_watch_icon(query)
         min_drop = int(w.get("min_drop", 1500 if want_currency == "USD" else 2000))
 
-        if cat_path:
-            url = (
+        items = []
+        fallback_url = "https://lalafo.kg/kyrgyzstan"
+        if cat_id or not cat_path:
+            api_params = {
+                "price[from]": p_from,
+                "price[to]": p_to,
+                "currency": want_currency,
+                "per-page": 20,
+            }
+            if cat_id:
+                api_params["category_id"] = int(cat_id)
+            else:
+                api_params["q"] = query
+            try:
+                items = fetch_lalafo_api(api_params)
+            except Exception as e:
+                log(f"Lalafo watch API error ({query}): {e}")
+                if errors is not None:
+                    errors.append(f"Lalafo {query}: {e}")
+                continue
+        else:
+            fallback_url = (
                 f"https://lalafo.kg{cat_path}"
                 f"?price[from]={p_from}&price[to]={p_to}&currency={want_currency}"
             )
-        else:
-            q_enc = urllib.parse.quote(query)
-            url = (
-                f"https://lalafo.kg/kyrgyzstan/q-{q_enc}"
-                f"?price[from]={p_from}&price[to]={p_to}&currency={want_currency}"
-            )
-        try:
-            page_html = fetch_text(url)
-        except Exception as e:
-            log(f"Lalafo watch fetch error ({query}): {e}")
-            continue
-
-        m = re.search(
-            r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
-            page_html,
-            re.S,
-        )
-        if not m:
-            continue
-
-        try:
-            data = json.loads(m.group(1))
-            queries = data["props"]["pageProps"]["dehydratedState"]["queries"]
-        except Exception as e:
-            log(f"Lalafo watch parse error ({query}): {e}")
-            continue
-
-        items = []
-        for q_item in queries:
-            qd = q_item.get("state", {}).get("data")
-            if isinstance(qd, dict) and "pages" in qd:
-                pages = qd.get("pages") or []
-                if pages and isinstance(pages[0], dict) and isinstance(pages[0].get("items"), list):
-                    items = pages[0]["items"]
-                    break
+            try:
+                page_html = fetch_text(fallback_url)
+                m = re.search(
+                    r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
+                    page_html,
+                    re.S,
+                )
+                if m:
+                    data = json.loads(m.group(1))
+                    queries = data["props"]["pageProps"]["dehydratedState"]["queries"]
+                    for q_item in queries:
+                        qd = q_item.get("state", {}).get("data")
+                        if isinstance(qd, dict) and "pages" in qd:
+                            pages = qd.get("pages") or []
+                            if pages and isinstance(pages[0], dict) and isinstance(pages[0].get("items"), list):
+                                items = pages[0]["items"]
+                                break
+            except Exception as e:
+                log(f"Lalafo watch fetch error ({query}): {e}")
+                if errors is not None:
+                    errors.append(f"Lalafo {query}: {e}")
+                continue
 
         for it in items:
             ad_id = str(it.get("id", ""))
@@ -476,8 +484,9 @@ def fetch_lalafo_watches(cfg: dict) -> list[dict]:
             t_low = title.lower()
             if any(bad in t_low for bad in WATCH_SPAM_WORDS):
                 continue
-            if cat_path and "arenda" in cat_path and any(bad in t_low for bad in RENT_SPAM_WORDS):
-                continue
+            if (cat_path and "arenda" in cat_path) or cat_id == 2043:
+                if any(bad in t_low for bad in RENT_SPAM_WORDS):
+                    continue
 
             seen_ids.add(ad_id)
             ad_url = it.get("url", "")
@@ -496,7 +505,7 @@ def fetch_lalafo_watches(cfg: dict) -> list[dict]:
                             specs = f"{badge}~{ppm:,} $/м²".replace(",", " ")
                     except ValueError:
                         pass
-            elif cat_path and "arenda-kvartir" in cat_path:
+            elif (cat_path and "arenda-kvartir" in cat_path) or cat_id == 2043:
                 if price <= 25000:
                     specs = "🔥 Выгодная аренда (до 25 тыс. сом/мес)"
 
@@ -516,10 +525,10 @@ def fetch_lalafo_watches(cfg: dict) -> list[dict]:
                     "city": it.get("city", ""),
                     "specs": specs,
                     "description": "",
-                    "url": ad_url or url,
+                    "url": ad_url or fallback_url,
                 }
             )
-        time.sleep(0.6)
+        time.sleep(0.3)
 
     return results
 
@@ -597,19 +606,27 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
     min_drop = max(1, int(cfg.get("min_price_drop_kgs", 5000)))
 
     all_cars = []
+    errors = []
+    mashina_count = 0
+    lalafo_cars_count = 0
+    watches_count = 0
+
     if cfg.get("check_mashina", True):
         m_cars = fetch_mashina(cfg)
-        log(f"Mashina.kg: получено {len(m_cars)} объявлений")
+        mashina_count = len(m_cars)
+        log(f"Mashina.kg: получено {mashina_count} объявлений")
         all_cars.extend(m_cars)
 
     if cfg.get("check_lalafo", True):
-        l_cars = fetch_lalafo(cfg)
-        log(f"Lalafo (авто): получено {len(l_cars)} объявлений")
+        l_cars = fetch_lalafo(cfg, errors=errors)
+        lalafo_cars_count = len(l_cars)
+        log(f"Lalafo (авто): получено {lalafo_cars_count} объявлений")
         all_cars.extend(l_cars)
 
-    w_items = fetch_lalafo_watches(cfg)
+    w_items = fetch_lalafo_watches(cfg, errors=errors)
+    watches_count = len(w_items)
     if w_items:
-        log(f"Lalafo (товары): получено {len(w_items)} объявлений")
+        log(f"Lalafo (товары): получено {watches_count} объявлений")
         all_cars.extend(w_items)
 
     new_cars = []
@@ -640,7 +657,18 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
     if not new_cars and not price_drops:
         if seen_dirty and not dry_run:
             save_seen(seen)
-        return {"scanned": len(all_cars), "new": 0, "sent": 0, "drops": 0, "sent_drops": 0, "paused": False}
+        return {
+            "scanned": len(all_cars),
+            "mashina_count": mashina_count,
+            "lalafo_cars_count": lalafo_cars_count,
+            "watches_count": watches_count,
+            "errors": errors,
+            "new": 0,
+            "sent": 0,
+            "drops": 0,
+            "sent_drops": 0,
+            "paused": False,
+        }
 
     token = (cfg.get("telegram_bot_token") or "").strip()
     chat_id = str(cfg.get("telegram_chat_id") or "").strip()
@@ -717,6 +745,10 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
     log(f"Отправлено в Telegram: новых {sent_count}, снижений цены {sent_drops} (в базе: {len(seen)})")
     return {
         "scanned": len(all_cars),
+        "mashina_count": mashina_count,
+        "lalafo_cars_count": lalafo_cars_count,
+        "watches_count": watches_count,
+        "errors": errors,
         "new": len(new_cars),
         "sent": sent_count,
         "drops": len(price_drops),
