@@ -18,6 +18,29 @@
   "check_lalafo": true,
   "interval_minutes": 30,
   "max_initial_notifications": 10,
+  "max_per_watch_batch": 3,
   "min_price_drop_kgs": 5000,
+  "watches": [
+    {"query": "iPhone", "price_from": 15000, "price_to": 50000, "currency": "KGS", "icon": "📱", "min_drop": 2000},
+    {
+      "query": "Ноутбуки",
+      "category_path": "/kyrgyzstan/kompyutery/noutbuki",
+      "price_from": 15000,
+      "price_to": 50000,
+      "currency": "KGS",
+      "icon": "💻",
+      "min_drop": 3000
+    },
+    {"query": "PS5", "price_from": 20000, "price_to": 55000, "currency": "KGS", "icon": "🎮", "min_drop": 2000},
+    {
+      "query": "Квартиры (аренда)",
+      "category_path": "/kyrgyzstan/kvartiry/arenda-kvartir/dolgosrochnaya-arenda-kvartir",
+      "price_from": 15000,
+      "price_to": 35000,
+      "currency": "KGS",
+      "icon": "🏠",
+      "min_drop": 2000
+    }
+  ],
   "paused": false
 }

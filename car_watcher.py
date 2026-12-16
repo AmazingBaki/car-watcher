@@ -47,10 +47,18 @@ def log(msg: str) -> None:
         pass
 
 
-def fetch_text(url: str, timeout: int = 20) -> str:
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="ignore")
+def fetch_text(url: str, timeout: int = 25) -> str:
+    last_err = None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="ignore")
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                time.sleep(1.5)
+    raise last_err
 
 
 DEFAULT_CONFIG = {
@@ -73,9 +81,35 @@ DEFAULT_CONFIG = {
     "check_lalafo": True,
     "interval_minutes": 30,
     "max_initial_notifications": 10,
+    "max_per_watch_batch": 3,
     "min_price_drop_kgs": 5000,
+    "watches": [
+        {"query": "iPhone", "price_from": 15000, "price_to": 50000, "currency": "KGS", "icon": "📱", "min_drop": 2000},
+        {
+            "query": "Ноутбуки",
+            "category_path": "/kyrgyzstan/kompyutery/noutbuki",
+            "price_from": 15000,
+            "price_to": 50000,
+            "currency": "KGS",
+            "icon": "💻",
+            "min_drop": 3000,
+        },
+        {"query": "PS5", "price_from": 20000, "price_to": 55000, "currency": "KGS", "icon": "🎮", "min_drop": 2000},
+        {
+            "query": "Квартиры (аренда)",
+            "category_path": "/kyrgyzstan/kvartiry/arenda-kvartir/dolgosrochnaya-arenda-kvartir",
+            "price_from": 15000,
+            "price_to": 35000,
+            "currency": "KGS",
+            "icon": "🏠",
+            "min_drop": 2000,
+        },
+    ],
     "paused": False,
 }
+
+WATCH_SPAM_WORDS = ("скупка", "выкуп", "сатып алабыз", "куплю", "прокат", "в рассрочку")
+RENT_SPAM_WORDS = ("посуточно", "на сутки", "по часам")
 
 
 def load_config() -> dict:
@@ -350,24 +384,173 @@ def fetch_lalafo(cfg: dict) -> list[dict]:
     return results
 
 
-def format_message(car: dict, old_price_kgs: int | None = None) -> str:
-    price_str = f"{car['price_kgs']:,}".replace(",", " ") + " сом" if car.get("price_kgs") else "Цена не указана"
-    if car.get("price_usd"):
-        price_str += f" ({car['price_usd']:,} $)".replace(",", " ")
+def pick_watch_icon(query: str) -> str:
+    q = (query or "").lower()
+    if any(k in q for k in ("iphone", "айфон", "samsung", "телефон", "xiaomi", "pixel")):
+        return "📱"
+    if any(k in q for k in ("ноутбук", "macbook", "laptop", "asus", "lenovo", "hp", "acer")):
+        return "💻"
+    if any(k in q for k in ("playstation", "ps4", "ps5", "xbox", "nintendo", "приставк")):
+        return "🎮"
+    if any(k in q for k in ("rtx", "видеокарт", "пк", "компьютер")):
+        return "🖥️"
+    if any(k in q for k in ("камер", "sony", "canon", "dji", "дрон", "gopro")):
+        return "📷"
+    if any(k in q for k in ("квартир", "дом", "комнат")):
+        return "🏠"
+    return "🔎"
 
+
+def fetch_lalafo_watches(cfg: dict) -> list[dict]:
+    watches = cfg.get("watches") or []
+    results = []
+    seen_ids = set()
+
+    for w in watches:
+        query = (w.get("query") or "").strip()
+        cat_path = (w.get("category_path") or "").strip()
+        if not query and not cat_path:
+            continue
+        p_from = int(w.get("price_from", 0))
+        p_to = int(w.get("price_to", 0))
+        want_currency = (w.get("currency") or "KGS").upper()
+        icon = w.get("icon") or pick_watch_icon(query)
+        min_drop = int(w.get("min_drop", 1500 if want_currency == "USD" else 2000))
+
+        if cat_path:
+            url = (
+                f"https://lalafo.kg{cat_path}"
+                f"?price[from]={p_from}&price[to]={p_to}&currency={want_currency}"
+            )
+        else:
+            q_enc = urllib.parse.quote(query)
+            url = (
+                f"https://lalafo.kg/kyrgyzstan/q-{q_enc}"
+                f"?price[from]={p_from}&price[to]={p_to}&currency={want_currency}"
+            )
+        try:
+            page_html = fetch_text(url)
+        except Exception as e:
+            log(f"Lalafo watch fetch error ({query}): {e}")
+            continue
+
+        m = re.search(
+            r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
+            page_html,
+            re.S,
+        )
+        if not m:
+            continue
+
+        try:
+            data = json.loads(m.group(1))
+            queries = data["props"]["pageProps"]["dehydratedState"]["queries"]
+        except Exception as e:
+            log(f"Lalafo watch parse error ({query}): {e}")
+            continue
+
+        items = []
+        for q_item in queries:
+            qd = q_item.get("state", {}).get("data")
+            if isinstance(qd, dict) and "pages" in qd:
+                pages = qd.get("pages") or []
+                if pages and isinstance(pages[0], dict) and isinstance(pages[0].get("items"), list):
+                    items = pages[0]["items"]
+                    break
+
+        for it in items:
+            ad_id = str(it.get("id", ""))
+            if not ad_id or ad_id in seen_ids:
+                continue
+
+            currency = (it.get("currency") or "KGS").upper()
+            price = it.get("price")
+            if currency != want_currency or price is None:
+                continue
+            if p_from and price < p_from:
+                continue
+            if p_to and price > p_to:
+                continue
+
+            title = (it.get("title") or "").strip()
+            t_low = title.lower()
+            if any(bad in t_low for bad in WATCH_SPAM_WORDS):
+                continue
+            if cat_path and "arenda" in cat_path and any(bad in t_low for bad in RENT_SPAM_WORDS):
+                continue
+
+            seen_ids.add(ad_id)
+            ad_url = it.get("url", "")
+            if ad_url.startswith("/"):
+                ad_url = "https://lalafo.kg" + ad_url
+
+            specs = ""
+            if cat_path and "prodazha-kvartir" in cat_path:
+                m_area = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:м²|м2|кв)", title, re.I)
+                if m_area:
+                    try:
+                        area = float(m_area.group(1).replace(",", "."))
+                        if area >= 12:
+                            ppm = int(round(price / area))
+                            badge = "🔥 Выгодно · " if ppm <= 1050 else ""
+                            specs = f"{badge}~{ppm:,} $/м²".replace(",", " ")
+                    except ValueError:
+                        pass
+            elif cat_path and "arenda-kvartir" in cat_path:
+                if price <= 25000:
+                    specs = "🔥 Выгодная аренда (до 25 тыс. сом/мес)"
+
+            results.append(
+                {
+                    "key": f"lalafo_w:{ad_id}",
+                    "group": f"watch:{query.lower()}",
+                    "icon": icon,
+                    "min_drop": min_drop,
+                    "currency": want_currency,
+                    "source": f"Lalafo · {query}",
+                    "title": title,
+                    "year": "",
+                    "price_kgs": int(price) if want_currency == "KGS" else None,
+                    "price_usd": int(price) if want_currency == "USD" else None,
+                    "price_val": int(price),
+                    "city": it.get("city", ""),
+                    "specs": specs,
+                    "description": "",
+                    "url": ad_url or url,
+                }
+            )
+        time.sleep(0.6)
+
+    return results
+
+
+def format_message(car: dict, old_price: int | None = None) -> str:
+    currency = (car.get("currency") or "KGS").upper()
+    if currency == "USD":
+        cur_price = car.get("price_usd") or car.get("price_val")
+        unit = "$"
+        price_str = f"{cur_price:,} $".replace(",", " ") if cur_price else "Цена не указана"
+    else:
+        cur_price = car.get("price_kgs") or car.get("price_val")
+        unit = "сом"
+        price_str = f"{cur_price:,} сом".replace(",", " ") if cur_price else "Цена не указана"
+        if car.get("price_usd"):
+            price_str += f" ({car['price_usd']:,} $)".replace(",", " ")
+
+    icon = car.get("icon", "🚗")
     title = html.escape(car["title"])
     year_part = f" ({html.escape(car['year'])})" if car.get("year") and car["year"] not in car["title"] else ""
 
     lines = []
-    if old_price_kgs and car.get("price_kgs") and old_price_kgs > car["price_kgs"]:
-        drop = old_price_kgs - car["price_kgs"]
+    if old_price and cur_price and old_price > cur_price:
+        drop = old_price - cur_price
         drop_str = f"{drop:,}".replace(",", " ")
-        old_str = f"{old_price_kgs:,}".replace(",", " ") + " сом"
-        lines.append(f"📉 <b>ЦЕНА СНИЖЕНА на {drop_str} сом!</b>")
-        lines.append(f"🚗 <b>{title}{year_part}</b>")
+        old_str = f"{old_price:,} {unit}".replace(",", " ")
+        lines.append(f"📉 <b>ЦЕНА СНИЖЕНА на {drop_str} {unit}!</b>")
+        lines.append(f"{icon} <b>{title}{year_part}</b>")
         lines.append(f"💰 <s>{html.escape(old_str)}</s> → <b>{html.escape(price_str)}</b>  |  🌐 {html.escape(car['source'])}")
     else:
-        lines.append(f"🚗 <b>{title}{year_part}</b>")
+        lines.append(f"{icon} <b>{title}{year_part}</b>")
         lines.append(f"💰 <b>{html.escape(price_str)}</b>  |  🌐 {html.escape(car['source'])}")
 
     if car.get("city"):
@@ -421,8 +604,13 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
 
     if cfg.get("check_lalafo", True):
         l_cars = fetch_lalafo(cfg)
-        log(f"Lalafo: получено {len(l_cars)} объявлений")
+        log(f"Lalafo (авто): получено {len(l_cars)} объявлений")
         all_cars.extend(l_cars)
+
+    w_items = fetch_lalafo_watches(cfg)
+    if w_items:
+        log(f"Lalafo (товары): получено {len(w_items)} объявлений")
+        all_cars.extend(w_items)
 
     new_cars = []
     price_drops = []
@@ -430,18 +618,21 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
 
     for c in all_cars:
         key = c["key"]
+        item_min_drop = max(1, int(c.get("min_drop", min_drop)))
+        cur_price = c.get("price_val") if c.get("price_val") is not None else c.get("price_kgs")
         if key not in seen:
             new_cars.append(c)
         else:
-            old_price = seen[key].get("price_kgs")
-            new_price = c.get("price_kgs")
-            if isinstance(old_price, (int, float)) and isinstance(new_price, (int, float)):
+            old_price = seen[key].get("price_val") if seen[key].get("price_val") is not None else seen[key].get("price_kgs")
+            if isinstance(old_price, (int, float)) and isinstance(cur_price, (int, float)):
                 old_price = int(old_price)
-                new_price = int(new_price)
-                if old_price - new_price >= min_drop:
+                new_price = int(cur_price)
+                if old_price - new_price >= item_min_drop:
                     price_drops.append((c, old_price))
                 elif new_price > old_price:
-                    seen[key]["price_kgs"] = new_price
+                    seen[key]["price_val"] = new_price
+                    if (c.get("currency") or "KGS").upper() == "KGS":
+                        seen[key]["price_kgs"] = new_price
                     seen_dirty = True
 
     log(f"Новых объявлений: {len(new_cars)}, снижений цены: {len(price_drops)} (первый запуск: {is_first_run})")
@@ -454,10 +645,24 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
     token = (cfg.get("telegram_bot_token") or "").strip()
     chat_id = str(cfg.get("telegram_chat_id") or "").strip()
 
-    to_send = new_cars
+    max_watch_batch = max(1, int(cfg.get("max_per_watch_batch", 3)))
+    car_new = [c for c in new_cars if not c["key"].startswith("lalafo_w:")]
+    watch_new = [c for c in new_cars if c["key"].startswith("lalafo_w:")]
+
+    to_send = []
     if is_first_run:
         limit = int(cfg.get("max_initial_notifications", 10))
-        to_send = new_cars[:limit]
+        to_send.extend(car_new[:limit])
+    else:
+        to_send.extend(car_new)
+
+    # Cap per watch query so adding a new /watch doesn't flood 24 messages at once
+    watch_counts: dict[str, int] = {}
+    for c in watch_new:
+        grp = c.get("group", "watch")
+        watch_counts[grp] = watch_counts.get(grp, 0) + 1
+        if watch_counts[grp] <= max_watch_batch:
+            to_send.append(c)
 
     now_iso = datetime.now().isoformat(timespec="seconds")
 
@@ -480,9 +685,12 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
 
     sent_drops = 0
     for c, old_p in price_drops:
-        if send_telegram(token, chat_id, format_message(c, old_price_kgs=old_p)):
+        if send_telegram(token, chat_id, format_message(c, old_price=old_p)):
             sent_drops += 1
-            seen[c["key"]]["price_kgs"] = c["price_kgs"]
+            cur_p = c.get("price_val") if c.get("price_val") is not None else c.get("price_kgs")
+            seen[c["key"]]["price_val"] = cur_p
+            if (c.get("currency") or "KGS").upper() == "KGS":
+                seen[c["key"]]["price_kgs"] = cur_p
             seen[c["key"]]["last_drop"] = now_iso
             seen_dirty = True
             time.sleep(0.4)
@@ -494,9 +702,12 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
             time.sleep(0.4)
 
     for c in new_cars:
+        cur_p = c.get("price_val") if c.get("price_val") is not None else c.get("price_kgs")
         seen[c["key"]] = {
             "title": c["title"],
-            "price_kgs": c["price_kgs"],
+            "price_kgs": c.get("price_kgs"),
+            "price_val": cur_p,
+            "currency": (c.get("currency") or "KGS").upper(),
             "first_seen": now_iso,
         }
         seen_dirty = True

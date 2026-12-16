@@ -7,7 +7,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from car_watcher import load_config, log, run_check, save_config, send_telegram
+from car_watcher import load_config, log, pick_watch_icon, run_check, save_config, send_telegram
 
 check_lock = threading.Lock()
 
@@ -25,9 +25,13 @@ def tg_api(token: str, method: str, params: dict | None = None, timeout: int = 3
 
 def register_commands(token: str) -> None:
     commands = [
-        {"command": "check", "description": "Проверить новые авто прямо сейчас"},
-        {"command": "price", "description": "Сменить бюджет: /price 200000 270000"},
-        {"command": "year", "description": "Минимальный год: /year 2002"},
+        {"command": "check", "description": "Проверить всё прямо сейчас"},
+        {"command": "watches", "description": "Список отслеживаемых товаров и квартир"},
+        {"command": "watch", "description": "Добавить товар: /watch iPhone 14 25000 45000"},
+        {"command": "unwatch", "description": "Удалить товар по номеру: /unwatch 2"},
+        {"command": "apartments", "description": "Квартиры: /apartments rent|buy|off"},
+        {"command": "price", "description": "Бюджет авто: /price 200000 270000"},
+        {"command": "year", "description": "Год авто от: /year 2002"},
         {"command": "pause", "description": "Поставить автопроверку на паузу"},
         {"command": "resume", "description": "Возобновить автопроверку"},
         {"command": "status", "description": "Текущие настройки и статус"},
@@ -50,27 +54,49 @@ def format_status(cfg: dict) -> str:
         sites.append("Lalafo")
     makes = ", ".join(cfg.get("makes", []))
     min_drop = f"{cfg.get('min_price_drop_kgs', 5000):,}".replace(",", " ")
+    watches = cfg.get("watches") or []
     return (
         f"📊 <b>Статус мониторинга:</b> {state}\n"
-        f"💰 <b>Бюджет:</b> {p_from} – {p_to} сом\n"
-        f"📉 <b>Снижение цены:</b> уведомлять от {min_drop} сом\n"
-        f"📅 <b>Год от:</b> {cfg.get('year_from', 2000)}\n"
+        f"🚗 <b>Авто:</b> {p_from} – {p_to} сом, от {cfg.get('year_from', 2000)} г. ({', '.join(sites)})\n"
+        f"📉 <b>Снижение цены авто:</b> от {min_drop} сом\n"
+        f"📦 <b>Доп. трекеры (Lalafo):</b> {len(watches)} шт. (подробнее: /watches)\n"
         f"⏱ <b>Интервал:</b> каждые {cfg.get('interval_minutes', 30)} мин\n"
-        f"🌐 <b>Сайты:</b> {', '.join(sites)}\n"
-        f"🚗 <b>Марки:</b> {makes}"
+        f"🏷 <b>Марки авто:</b> {makes}"
     )
+
+
+def format_watches(cfg: dict) -> str:
+    watches = cfg.get("watches") or []
+    if not watches:
+        return "📦 Дополнительных трекеров нет.\nДобавьте любой товар: <code>/watch iPhone 14 25000 45000</code>"
+    lines = ["📦 <b>Отслеживаемые товары и квартиры (Lalafo):</b>\n"]
+    for idx, w in enumerate(watches, 1):
+        icon = w.get("icon") or pick_watch_icon(w.get("query", ""))
+        cur = "$" if (w.get("currency") or "KGS").upper() == "USD" else "сом"
+        pf = f"{int(w.get('price_from', 0)):,}".replace(",", " ")
+        pt = f"{int(w.get('price_to', 0)):,}".replace(",", " ")
+        lines.append(f"{idx}. {icon} <b>{w.get('query', '')}</b> — {pf} – {pt} {cur}")
+    lines.append("\nДобавить: <code>/watch PS5 25000 50000</code>")
+    lines.append("Удалить: <code>/unwatch 1</code>")
+    lines.append("Квартиры: <code>/apartments rent 15000 35000</code> или <code>/apartments buy 20000 55000</code>")
+    return "\n".join(lines)
 
 
 def format_help() -> str:
     return (
         "🤖 <b>Команды управления ботом:</b>\n\n"
-        "/check — проверить новые объявления прямо сейчас\n"
-        "/price 200000 270000 — изменить диапазон цены (сом)\n"
-        "/year 2002 — изменить минимальный год выпуска\n"
+        "/check — проверить авто, товары и квартиры сейчас\n"
+        "/watches — список отслеживаемых товаров и квартир\n"
+        "/watch iPhone 14 25000 45000 — добавить любой товар (сом)\n"
+        "/unwatch 2 — удалить товар по номеру из /watches\n"
+        "/apartments rent 15000 35000 — аренда квартир (сом/мес)\n"
+        "/apartments buy 20000 55000 — покупка квартир ($)\n"
+        "/apartments off — отключить квартиры\n"
+        "/price 200000 270000 — изменить бюджет авто (сом)\n"
+        "/year 2002 — изменить минимальный год авто\n"
         "/pause — поставить автопроверку на паузу\n"
         "/resume — возобновить автопроверку\n"
-        "/status — показать текущие настройки\n"
-        "/help — эта справка"
+        "/status — показать текущие настройки"
     )
 
 
@@ -160,6 +186,125 @@ def handle_command(token: str, chat_id: str, text: str) -> None:
         save_config(cfg)
         log(f"Минимальный год обновлён: {year_val}")
         send_telegram(token, chat_id, f"✅ Теперь ищу авто от <b>{year_val} года</b>.\nОтправьте /check для проверки.")
+
+    elif cmd == "/watches":
+        send_telegram(token, chat_id, format_watches(cfg))
+
+    elif cmd == "/watch":
+        if len(args) < 3 or not (args[-2].isdigit() and args[-1].isdigit()):
+            send_telegram(
+                token,
+                chat_id,
+                "Формат: <code>/watch название от до</code> (в сомах)\n"
+                "Примеры:\n"
+                "<code>/watch iPhone 14 25000 45000</code>\n"
+                "<code>/watch MacBook 30000 70000</code>\n"
+                "<code>/watch PS5 25000 50000</code>",
+            )
+            return
+        query = " ".join(args[:-2]).strip()
+        p_from, p_to = int(args[-2]), int(args[-1])
+        if not query or p_from < 0 or p_to <= p_from:
+            send_telegram(token, chat_id, "⚠️ Проверьте название и цены (вторая сумма должна быть больше первой).")
+            return
+        watches = list(cfg.get("watches") or [])
+        icon = pick_watch_icon(query)
+        min_drop = max(1000, min(5000, int((p_to - p_from) * 0.1)))
+        watches.append(
+            {
+                "query": query,
+                "price_from": p_from,
+                "price_to": p_to,
+                "currency": "KGS",
+                "icon": icon,
+                "min_drop": min_drop,
+            }
+        )
+        cfg["watches"] = watches
+        save_config(cfg)
+        log(f"Добавлен трекер: {query} ({p_from}-{p_to} KGS)")
+        pf = f"{p_from:,}".replace(",", " ")
+        pt = f"{p_to:,}".replace(",", " ")
+        send_telegram(token, chat_id, f"✅ Добавлено: {icon} <b>{query}</b> ({pf} – {pt} сом).\nОтправьте /check для проверки.")
+
+    elif cmd == "/unwatch":
+        watches = list(cfg.get("watches") or [])
+        if len(args) != 1 or not args[0].isdigit():
+            send_telegram(token, chat_id, "Укажите номер из /watches, например: <code>/unwatch 2</code>")
+            return
+        idx = int(args[0]) - 1
+        if idx < 0 or idx >= len(watches):
+            send_telegram(token, chat_id, f"⚠️ Нет трекера с номером {args[0]}. Посмотрите список в /watches.")
+            return
+        removed = watches.pop(idx)
+        cfg["watches"] = watches
+        save_config(cfg)
+        log(f"Удалён трекер: {removed.get('query')}")
+        send_telegram(token, chat_id, f"🗑 Удалено: <b>{removed.get('query')}</b>")
+
+    elif cmd == "/apartments":
+        if not args or args[0].lower() not in ("rent", "buy", "off"):
+            send_telegram(
+                token,
+                chat_id,
+                "Управление квартирами:\n"
+                "<code>/apartments rent 15000 35000</code> — аренда (сом/мес)\n"
+                "<code>/apartments buy 20000 55000</code> — покупка ($)\n"
+                "<code>/apartments off</code> — отключить",
+            )
+            return
+        mode = args[0].lower()
+        watches = [w for w in (cfg.get("watches") or []) if "kvartir" not in (w.get("category_path") or "")]
+        if mode == "off":
+            cfg["watches"] = watches
+            save_config(cfg)
+            send_telegram(token, chat_id, "🏠 Мониторинг квартир отключён.")
+            return
+
+        if mode == "rent":
+            p_from = int(args[1]) if len(args) >= 3 and args[1].isdigit() else 15000
+            p_to = int(args[2]) if len(args) >= 3 and args[2].isdigit() else 35000
+            if p_to <= p_from:
+                send_telegram(token, chat_id, "⚠️ Вторая сумма должна быть больше первой.")
+                return
+            watches.append(
+                {
+                    "query": "Квартиры (аренда)",
+                    "category_path": "/kyrgyzstan/kvartiry/arenda-kvartir/dolgosrochnaya-arenda-kvartir",
+                    "price_from": p_from,
+                    "price_to": p_to,
+                    "currency": "KGS",
+                    "icon": "🏠",
+                    "min_drop": 2000,
+                }
+            )
+            cfg["watches"] = watches
+            save_config(cfg)
+            pf = f"{p_from:,}".replace(",", " ")
+            pt = f"{p_to:,}".replace(",", " ")
+            send_telegram(token, chat_id, f"🏠 Включена <b>аренда квартир</b>: {pf} – {pt} сом/мес.\nОтправьте /check для проверки.")
+        else:
+            p_from = int(args[1]) if len(args) >= 3 and args[1].isdigit() else 20000
+            p_to = int(args[2]) if len(args) >= 3 and args[2].isdigit() else 55000
+            if p_to <= p_from:
+                send_telegram(token, chat_id, "⚠️ Вторая сумма должна быть больше первой.")
+                return
+            watches.append(
+                {
+                    "query": "Квартиры (покупка)",
+                    "category_path": "/kyrgyzstan/kvartiry/prodazha-kvartir",
+                    "price_from": p_from,
+                    "price_to": p_to,
+                    "currency": "USD",
+                    "icon": "🏠",
+                    "min_drop": 1500,
+                }
+            )
+            cfg["watches"] = watches
+            save_config(cfg)
+            pf = f"{p_from:,}".replace(",", " ")
+            pt = f"{p_to:,}".replace(",", " ")
+            send_telegram(token, chat_id, f"🏠 Переключено на <b>покупку квартир</b>: {pf} – {pt} $.\nОтправьте /check для проверки.")
 
     else:
         send_telegram(token, chat_id, "Неизвестная команда. Отправьте /help чтобы посмотреть список команд.")
