@@ -73,6 +73,7 @@ DEFAULT_CONFIG = {
     "check_lalafo": True,
     "interval_minutes": 30,
     "max_initial_notifications": 10,
+    "min_price_drop_kgs": 5000,
     "paused": False,
 }
 
@@ -349,17 +350,26 @@ def fetch_lalafo(cfg: dict) -> list[dict]:
     return results
 
 
-def format_message(car: dict) -> str:
+def format_message(car: dict, old_price_kgs: int | None = None) -> str:
     price_str = f"{car['price_kgs']:,}".replace(",", " ") + " сом" if car.get("price_kgs") else "Цена не указана"
     if car.get("price_usd"):
         price_str += f" ({car['price_usd']:,} $)".replace(",", " ")
 
     title = html.escape(car["title"])
     year_part = f" ({html.escape(car['year'])})" if car.get("year") and car["year"] not in car["title"] else ""
-    lines = [
-        f"🚗 <b>{title}{year_part}</b>",
-        f"💰 <b>{html.escape(price_str)}</b>  |  🌐 {html.escape(car['source'])}",
-    ]
+
+    lines = []
+    if old_price_kgs and car.get("price_kgs") and old_price_kgs > car["price_kgs"]:
+        drop = old_price_kgs - car["price_kgs"]
+        drop_str = f"{drop:,}".replace(",", " ")
+        old_str = f"{old_price_kgs:,}".replace(",", " ") + " сом"
+        lines.append(f"📉 <b>ЦЕНА СНИЖЕНА на {drop_str} сом!</b>")
+        lines.append(f"🚗 <b>{title}{year_part}</b>")
+        lines.append(f"💰 <s>{html.escape(old_str)}</s> → <b>{html.escape(price_str)}</b>  |  🌐 {html.escape(car['source'])}")
+    else:
+        lines.append(f"🚗 <b>{title}{year_part}</b>")
+        lines.append(f"💰 <b>{html.escape(price_str)}</b>  |  🌐 {html.escape(car['source'])}")
+
     if car.get("city"):
         lines.append(f"📍 {html.escape(car['city'])}")
     if car.get("specs"):
@@ -397,10 +407,11 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
     cfg = load_config()
     if cfg.get("paused", False) and not force:
         log("Мониторинг на паузе — проверка пропущена.")
-        return {"scanned": 0, "new": 0, "sent": 0, "paused": True}
+        return {"scanned": 0, "new": 0, "sent": 0, "drops": 0, "sent_drops": 0, "paused": True}
 
     seen = load_seen()
     is_first_run = len(seen) == 0
+    min_drop = max(1, int(cfg.get("min_price_drop_kgs", 5000)))
 
     all_cars = []
     if cfg.get("check_mashina", True):
@@ -413,11 +424,32 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
         log(f"Lalafo: получено {len(l_cars)} объявлений")
         all_cars.extend(l_cars)
 
-    new_cars = [c for c in all_cars if c["key"] not in seen]
-    log(f"Новых объявлений: {len(new_cars)} (первый запуск: {is_first_run})")
+    new_cars = []
+    price_drops = []
+    seen_dirty = False
 
-    if not new_cars:
-        return {"scanned": len(all_cars), "new": 0, "sent": 0, "paused": False}
+    for c in all_cars:
+        key = c["key"]
+        if key not in seen:
+            new_cars.append(c)
+        else:
+            old_price = seen[key].get("price_kgs")
+            new_price = c.get("price_kgs")
+            if isinstance(old_price, (int, float)) and isinstance(new_price, (int, float)):
+                old_price = int(old_price)
+                new_price = int(new_price)
+                if old_price - new_price >= min_drop:
+                    price_drops.append((c, old_price))
+                elif new_price > old_price:
+                    seen[key]["price_kgs"] = new_price
+                    seen_dirty = True
+
+    log(f"Новых объявлений: {len(new_cars)}, снижений цены: {len(price_drops)} (первый запуск: {is_first_run})")
+
+    if not new_cars and not price_drops:
+        if seen_dirty and not dry_run:
+            save_seen(seen)
+        return {"scanned": len(all_cars), "new": 0, "sent": 0, "drops": 0, "sent_drops": 0, "paused": False}
 
     token = (cfg.get("telegram_bot_token") or "").strip()
     chat_id = str(cfg.get("telegram_chat_id") or "").strip()
@@ -430,17 +462,30 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
     now_iso = datetime.now().isoformat(timespec="seconds")
 
     if dry_run:
+        for c, old_p in price_drops:
+            print("-" * 50)
+            print(f"[СНИЖЕНИЕ -{old_p - c['price_kgs']} сом] [{c['source']}] {c['title']} — {old_p} -> {c['price_kgs']} сом | {c['city']}")
+            print(f"  {c['url']}")
         for c in to_send:
             print("-" * 50)
             print(f"[{c['source']}] {c['title']} ({c['year']}) — {c['price_kgs']} сом | {c['city']}")
             if c["specs"]:
                 print(f"  {c['specs']}")
             print(f"  {c['url']}")
-        return {"scanned": len(all_cars), "new": len(new_cars), "sent": 0, "paused": False}
+        return {"scanned": len(all_cars), "new": len(new_cars), "sent": 0, "drops": len(price_drops), "sent_drops": 0, "paused": False}
 
     if not token or not chat_id:
         log("ОШИБКА: Не заполнены telegram_bot_token или telegram_chat_id в config.json. Запустите setup_telegram.py.")
-        return {"scanned": len(all_cars), "new": len(new_cars), "sent": 0, "paused": False}
+        return {"scanned": len(all_cars), "new": len(new_cars), "sent": 0, "drops": len(price_drops), "sent_drops": 0, "paused": False}
+
+    sent_drops = 0
+    for c, old_p in price_drops:
+        if send_telegram(token, chat_id, format_message(c, old_price_kgs=old_p)):
+            sent_drops += 1
+            seen[c["key"]]["price_kgs"] = c["price_kgs"]
+            seen[c["key"]]["last_drop"] = now_iso
+            seen_dirty = True
+            time.sleep(0.4)
 
     sent_count = 0
     for c in to_send:
@@ -454,9 +499,19 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
             "price_kgs": c["price_kgs"],
             "first_seen": now_iso,
         }
-    save_seen(seen)
-    log(f"Отправлено в Telegram: {sent_count} (сохранено в базе: {len(seen)})")
-    return {"scanned": len(all_cars), "new": len(new_cars), "sent": sent_count, "paused": False}
+        seen_dirty = True
+
+    if seen_dirty:
+        save_seen(seen)
+    log(f"Отправлено в Telegram: новых {sent_count}, снижений цены {sent_drops} (в базе: {len(seen)})")
+    return {
+        "scanned": len(all_cars),
+        "new": len(new_cars),
+        "sent": sent_count,
+        "drops": len(price_drops),
+        "sent_drops": sent_drops,
+        "paused": False,
+    }
 
 
 def main() -> None:

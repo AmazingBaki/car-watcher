@@ -49,9 +49,11 @@ def format_status(cfg: dict) -> str:
     if cfg.get("check_lalafo", True):
         sites.append("Lalafo")
     makes = ", ".join(cfg.get("makes", []))
+    min_drop = f"{cfg.get('min_price_drop_kgs', 5000):,}".replace(",", " ")
     return (
         f"📊 <b>Статус мониторинга:</b> {state}\n"
         f"💰 <b>Бюджет:</b> {p_from} – {p_to} сом\n"
+        f"📉 <b>Снижение цены:</b> уведомлять от {min_drop} сом\n"
         f"📅 <b>Год от:</b> {cfg.get('year_from', 2000)}\n"
         f"⏱ <b>Интервал:</b> каждые {cfg.get('interval_minutes', 30)} мин\n"
         f"🌐 <b>Сайты:</b> {', '.join(sites)}\n"
@@ -79,17 +81,19 @@ def run_manual_check(token: str, chat_id: str) -> None:
     try:
         send_telegram(token, chat_id, "🔍 Проверяю Mashina.kg и Lalafo...")
         res = run_check(dry_run=False, force=True)
-        if res["sent"] > 0:
+        sent_new = res.get("sent", 0)
+        sent_drops = res.get("sent_drops", 0)
+        if sent_new > 0 or sent_drops > 0:
             send_telegram(
                 token,
                 chat_id,
-                f"✅ Проверка завершена: просмотрено {res['scanned']} авто, отправлено новых — {res['sent']}.",
+                f"✅ Проверка завершена: просмотрено {res['scanned']} авто, новых — {sent_new}, снижений цены — {sent_drops}.",
             )
         else:
             send_telegram(
                 token,
                 chat_id,
-                f"✅ Проверка завершена: просмотрено {res['scanned']} авто, новых объявлений пока нет.",
+                f"✅ Проверка завершена: просмотрено {res['scanned']} авто, новых объявлений и снижений цены пока нет.",
             )
     except Exception as e:
         log(f"Ошибка ручной проверки: {e}")
