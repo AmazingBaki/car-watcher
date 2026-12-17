@@ -54,12 +54,21 @@ def format_status(cfg: dict) -> str:
         sites.append("Lalafo")
     makes = ", ".join(cfg.get("makes", []))
     min_drop = f"{cfg.get('min_price_drop_kgs', 5000):,}".replace(",", " ")
+    h_mode = (cfg.get("house_mode") or "rent").lower()
+    if h_mode == "rent":
+        h_str = f"Аренда {cfg.get('house_rent_from', 15000):,} – {cfg.get('house_rent_to', 35000):,} сом".replace(",", " ")
+    elif h_mode == "buy":
+        h_str = f"Покупка {cfg.get('house_buy_from', 20000):,} – {cfg.get('house_buy_to', 55000):,} $".replace(",", " ")
+    else:
+        h_str = "Отключено"
+    lalafo_note = " (через ПК в КР)" if cfg.get("skip_lalafo") else ""
     watches = cfg.get("watches") or []
     return (
         f"📊 <b>Статус мониторинга:</b> {state}\n"
-        f"🚗 <b>Авто:</b> {p_from} – {p_to} сом, от {cfg.get('year_from', 2000)} г. ({', '.join(sites)})\n"
+        f"🚗 <b>Авто (Mashina.kg):</b> {p_from} – {p_to} сом, от {cfg.get('year_from', 2000)} г.\n"
+        f"🏠 <b>Квартиры (House.kg):</b> {h_str}\n"
         f"📉 <b>Снижение цены авто:</b> от {min_drop} сом\n"
-        f"📦 <b>Доп. трекеры (Lalafo):</b> {len(watches)} шт. (подробнее: /watches)\n"
+        f"📦 <b>Lalafo-трекеры{lalafo_note}:</b> {len(watches)} шт. (/watches)\n"
         f"⏱ <b>Интервал:</b> каждые {cfg.get('interval_minutes', 30)} мин\n"
         f"🏷 <b>Марки авто:</b> {makes}"
     )
@@ -109,13 +118,16 @@ def run_manual_check(token: str, chat_id: str) -> None:
         res = run_check(dry_run=False, force=True)
         sent_new = res.get("sent", 0)
         sent_drops = res.get("sent_drops", 0)
-        summary = (
-            f"✅ <b>Проверка завершена:</b>\n"
-            f"• Mashina.kg (авто): {res.get('mashina_count', 0)}\n"
-            f"• Lalafo (авто): {res.get('lalafo_cars_count', 0)}\n"
-            f"• Lalafo (товары и квартиры): {res.get('watches_count', 0)}\n"
-            f"Новых отправлено: <b>{sent_new}</b> | Снижений цены: <b>{sent_drops}</b>"
-        )
+        lines = [
+            "✅ <b>Проверка завершена:</b>",
+            f"• Mashina.kg (авто): {res.get('mashina_count', 0)}",
+            f"• House.kg (квартиры): {res.get('house_count', 0)}",
+        ]
+        if not load_config().get("skip_lalafo"):
+            lines.append(f"• Lalafo (авто): {res.get('lalafo_cars_count', 0)}")
+            lines.append(f"• Lalafo (товары): {res.get('watches_count', 0)}")
+        lines.append(f"Новых отправлено: <b>{sent_new}</b> | Снижений цены: <b>{sent_drops}</b>")
+        summary = "\n".join(lines)
         errs = res.get("errors") or []
         if errs:
             summary += "\n⚠️ Ошибки:\n" + "\n".join(f"• {e}" for e in errs[:4])
@@ -255,9 +267,10 @@ def handle_command(token: str, chat_id: str, text: str) -> None:
         mode = args[0].lower()
         watches = [w for w in (cfg.get("watches") or []) if "kvartir" not in (w.get("category_path") or "")]
         if mode == "off":
+            cfg["house_mode"] = "off"
             cfg["watches"] = watches
             save_config(cfg)
-            send_telegram(token, chat_id, "🏠 Мониторинг квартир отключён.")
+            send_telegram(token, chat_id, "🏠 Мониторинг квартир (House.kg и Lalafo) отключён.")
             return
 
         if mode == "rent":
@@ -266,6 +279,9 @@ def handle_command(token: str, chat_id: str, text: str) -> None:
             if p_to <= p_from:
                 send_telegram(token, chat_id, "⚠️ Вторая сумма должна быть больше первой.")
                 return
+            cfg["house_mode"] = "rent"
+            cfg["house_rent_from"] = p_from
+            cfg["house_rent_to"] = p_to
             watches.append(
                 {
                     "query": "Квартиры (аренда)",
@@ -282,13 +298,16 @@ def handle_command(token: str, chat_id: str, text: str) -> None:
             save_config(cfg)
             pf = f"{p_from:,}".replace(",", " ")
             pt = f"{p_to:,}".replace(",", " ")
-            send_telegram(token, chat_id, f"🏠 Включена <b>аренда квартир</b>: {pf} – {pt} сом/мес.\nОтправьте /check для проверки.")
+            send_telegram(token, chat_id, f"🏠 Включена <b>аренда квартир (House.kg)</b>: {pf} – {pt} сом/мес.\nОтправьте /check для проверки.")
         else:
             p_from = int(args[1]) if len(args) >= 3 and args[1].isdigit() else 20000
             p_to = int(args[2]) if len(args) >= 3 and args[2].isdigit() else 55000
             if p_to <= p_from:
                 send_telegram(token, chat_id, "⚠️ Вторая сумма должна быть больше первой.")
                 return
+            cfg["house_mode"] = "buy"
+            cfg["house_buy_from"] = p_from
+            cfg["house_buy_to"] = p_to
             watches.append(
                 {
                     "query": "Квартиры (покупка)",
@@ -304,7 +323,7 @@ def handle_command(token: str, chat_id: str, text: str) -> None:
             save_config(cfg)
             pf = f"{p_from:,}".replace(",", " ")
             pt = f"{p_to:,}".replace(",", " ")
-            send_telegram(token, chat_id, f"🏠 Переключено на <b>покупку квартир</b>: {pf} – {pt} $.\nОтправьте /check для проверки.")
+            send_telegram(token, chat_id, f"🏠 Переключено на <b>покупку квартир (House.kg)</b>: {pf} – {pt} $.\nОтправьте /check для проверки.")
 
     else:
         send_telegram(token, chat_id, "Неизвестная команда. Отправьте /help чтобы посмотреть список команд.")

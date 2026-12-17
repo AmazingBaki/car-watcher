@@ -91,7 +91,13 @@ DEFAULT_CONFIG = {
         "Daihatsu",
     ],
     "check_mashina": True,
+    "check_house": True,
     "check_lalafo": True,
+    "house_mode": "rent",
+    "house_rent_from": 15000,
+    "house_rent_to": 35000,
+    "house_buy_from": 20000,
+    "house_buy_to": 55000,
     "interval_minutes": 30,
     "max_initial_notifications": 10,
     "max_per_watch_batch": 3,
@@ -135,6 +141,8 @@ def load_config() -> dict:
         cfg["year_from"] = int(os.environ["YEAR_FROM"])
     if os.environ.get("INTERVAL_MINUTES", "").isdigit() and not CONFIG_PATH.exists():
         cfg["interval_minutes"] = int(os.environ["INTERVAL_MINUTES"])
+    if os.environ.get("SKIP_LALAFO", "").lower() in ("1", "true", "yes"):
+        cfg["skip_lalafo"] = True
     return cfg
 
 
@@ -298,6 +306,136 @@ def matches_makes(title: str, makes: list[str]) -> bool:
 def extract_year_from_text(text: str) -> int:
     m = re.search(r"\b(19[89]\d|20[0-2]\d)\b", text or "")
     return int(m.group(1)) if m else 0
+
+
+def fetch_house_kg(cfg: dict, errors: list[str] | None = None) -> list[dict]:
+    mode = (cfg.get("house_mode") or "rent").lower()
+    if mode == "off":
+        return []
+
+    if mode == "buy":
+        base_url = "https://www.house.kg/kupit-kvartiru"
+        p_from = int(cfg.get("house_buy_from", 20000))
+        p_to = int(cfg.get("house_buy_to", 55000))
+        want_currency = "USD"
+        price_id = 2
+        min_drop = 1500
+        src_label = "House.kg · Покупка"
+    else:
+        base_url = "https://www.house.kg/snyat-kvartiru"
+        p_from = int(cfg.get("house_rent_from", 15000))
+        p_to = int(cfg.get("house_rent_to", 35000))
+        want_currency = "KGS"
+        price_id = 1
+        min_drop = 2000
+        src_label = "House.kg · Аренда"
+
+    results = []
+    seen_ids = set()
+
+    url = f"{base_url}?price_from={p_from}&price_to={p_to}&currency={price_id}"
+    try:
+        body = fetch_text(url, timeout=25)
+    except Exception as e:
+        log(f"House.kg fetch error: {e}")
+        if errors is not None:
+            errors.append(f"House.kg: {e}")
+        return results
+
+    found = []
+    for s in re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)', body, re.S):
+        if "slug" not in s or "prices" not in s:
+            continue
+        try:
+            raw = json.loads('"' + s + '"')
+        except Exception:
+            continue
+        for m in re.finditer(r'"list":\[\{"id":', raw):
+            try:
+                arr, _ = json.JSONDecoder().raw_decode(raw, m.start() + 7)
+                if arr and isinstance(arr[0], dict) and "prices" in arr[0] and "slug" in arr[0]:
+                    found = arr
+                    break
+            except Exception:
+                pass
+        if found:
+            break
+
+    for it in found:
+        ad_id = str(it.get("id", ""))
+        if not ad_id or ad_id in seen_ids:
+            continue
+
+        prices = it.get("prices") or []
+        kgs_price = next((p.get("price") for p in prices if p.get("id") == 1), None)
+        usd_price = next((p.get("price") for p in prices if p.get("id") == 2), None)
+        cur_val = kgs_price if price_id == 1 else usd_price
+        if cur_val is None:
+            continue
+        cur_val = int(cur_val)
+        if p_from and cur_val < p_from:
+            continue
+        if p_to and cur_val > p_to:
+            continue
+
+        seen_ids.add(ad_id)
+        rooms = it.get("rooms")
+        sq = it.get("square")
+        floor = it.get("floor")
+        floors = it.get("floors")
+        address = (it.get("address") or "").strip()
+
+        title_parts = []
+        if rooms:
+            title_parts.append(f"{rooms}-комн. кв.")
+        else:
+            title_parts.append("Квартира")
+        if sq:
+            title_parts.append(f"{sq} м²")
+        if floor and floors:
+            title_parts.append(f"{floor}/{floors} эт.")
+        title = ", ".join(title_parts)
+
+        spec_parts = []
+        if it.get("price_rating") == "below":
+            spec_parts.append("🔥 Ниже рынка")
+        elif mode == "rent" and cur_val <= 25000:
+            spec_parts.append("🔥 Выгодная аренда")
+        if it.get("is_business") is False:
+            spec_parts.append("👤 Собственник")
+        if mode == "buy" and sq:
+            try:
+                ppm = int(round(cur_val / float(sq)))
+                spec_parts.append(f"~{ppm:,} $/м²".replace(",", " "))
+            except Exception:
+                pass
+
+        desc = (it.get("description") or "").strip().replace("\n", " ")
+        if len(desc) > 140:
+            desc = desc[:137] + "..."
+        slug = it.get("slug", "")
+
+        results.append(
+            {
+                "key": f"house:{ad_id}",
+                "group": f"house:{mode}",
+                "icon": "🏠",
+                "min_drop": min_drop,
+                "currency": want_currency,
+                "source": src_label,
+                "title": title,
+                "year": "",
+                "price_kgs": int(kgs_price) if kgs_price else None,
+                "price_usd": int(usd_price) if usd_price else None,
+                "price_val": cur_val,
+                "city": address or "Бишкек / КР",
+                "specs": " · ".join(spec_parts),
+                "description": desc,
+                "url": f"https://www.house.kg/details/{slug}" if slug else url,
+            }
+        )
+
+    return results
 
 
 def fetch_lalafo_api(params: dict, timeout: int = 20) -> list[dict]:
@@ -595,7 +733,7 @@ def send_telegram(token: str, chat_id: str, text: str) -> bool:
         return False
 
 
-def run_check(dry_run: bool = False, force: bool = False) -> dict:
+def run_check(dry_run: bool = False, force: bool = False, lalafo_only: bool = False) -> dict:
     cfg = load_config()
     if cfg.get("paused", False) and not force:
         log("Мониторинг на паузе — проверка пропущена.")
@@ -604,30 +742,39 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
     seen = load_seen()
     is_first_run = len(seen) == 0
     min_drop = max(1, int(cfg.get("min_price_drop_kgs", 5000)))
+    skip_lalafo = bool(cfg.get("skip_lalafo", False)) and not lalafo_only
 
     all_cars = []
     errors = []
     mashina_count = 0
+    house_count = 0
     lalafo_cars_count = 0
     watches_count = 0
 
-    if cfg.get("check_mashina", True):
+    if not lalafo_only and cfg.get("check_mashina", True):
         m_cars = fetch_mashina(cfg)
         mashina_count = len(m_cars)
         log(f"Mashina.kg: получено {mashina_count} объявлений")
         all_cars.extend(m_cars)
 
-    if cfg.get("check_lalafo", True):
+    if not lalafo_only and cfg.get("check_house", True):
+        h_items = fetch_house_kg(cfg, errors=errors)
+        house_count = len(h_items)
+        log(f"House.kg: получено {house_count} объявлений")
+        all_cars.extend(h_items)
+
+    if not skip_lalafo and cfg.get("check_lalafo", True):
         l_cars = fetch_lalafo(cfg, errors=errors)
         lalafo_cars_count = len(l_cars)
         log(f"Lalafo (авто): получено {lalafo_cars_count} объявлений")
         all_cars.extend(l_cars)
 
-    w_items = fetch_lalafo_watches(cfg, errors=errors)
-    watches_count = len(w_items)
-    if w_items:
-        log(f"Lalafo (товары): получено {watches_count} объявлений")
-        all_cars.extend(w_items)
+    if not skip_lalafo:
+        w_items = fetch_lalafo_watches(cfg, errors=errors)
+        watches_count = len(w_items)
+        if w_items:
+            log(f"Lalafo (товары): получено {watches_count} объявлений")
+            all_cars.extend(w_items)
 
     new_cars = []
     price_drops = []
@@ -660,6 +807,7 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
         return {
             "scanned": len(all_cars),
             "mashina_count": mashina_count,
+            "house_count": house_count,
             "lalafo_cars_count": lalafo_cars_count,
             "watches_count": watches_count,
             "errors": errors,
@@ -674,8 +822,8 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
     chat_id = str(cfg.get("telegram_chat_id") or "").strip()
 
     max_watch_batch = max(1, int(cfg.get("max_per_watch_batch", 3)))
-    car_new = [c for c in new_cars if not c["key"].startswith("lalafo_w:")]
-    watch_new = [c for c in new_cars if c["key"].startswith("lalafo_w:")]
+    car_new = [c for c in new_cars if not c["key"].startswith(("lalafo_w:", "house:"))]
+    watch_new = [c for c in new_cars if c["key"].startswith(("lalafo_w:", "house:"))]
 
     to_send = []
     if is_first_run:
@@ -746,6 +894,7 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
     return {
         "scanned": len(all_cars),
         "mashina_count": mashina_count,
+        "house_count": house_count,
         "lalafo_cars_count": lalafo_cars_count,
         "watches_count": watches_count,
         "errors": errors,
@@ -758,10 +907,11 @@ def run_check(dry_run: bool = False, force: bool = False) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Мониторинг авто на Mashina.kg и Lalafo с уведомлениями в Telegram")
+    parser = argparse.ArgumentParser(description="Мониторинг авто, квартир и товаров с уведомлениями в Telegram")
     parser.add_argument("--once", action="store_true", help="Выполнить одну проверку и выйти")
     parser.add_argument("--loop", action="store_true", help="Работать в цикле каждые N минут")
-    parser.add_argument("--dry-run", action="store_true", help="Показать найденные авто в консоли без отправки в Telegram")
+    parser.add_argument("--dry-run", action="store_true", help="Показать найденное в консоли без отправки в Telegram")
+    parser.add_argument("--lalafo-only", action="store_true", help="Проверять только Lalafo (для запуска с ПК в КР без конфликта с Railway)")
     args = parser.parse_args()
 
     if args.loop and not args.once:
@@ -770,12 +920,12 @@ def main() -> None:
         log(f"Запуск мониторинга в цикле (интервал: {interval} мин)...")
         while True:
             try:
-                run_check(dry_run=args.dry_run)
+                run_check(dry_run=args.dry_run, lalafo_only=args.lalafo_only)
             except Exception as e:
                 log(f"Неожиданная ошибка проверки: {e}")
             time.sleep(interval * 60)
     else:
-        run_check(dry_run=args.dry_run)
+        run_check(dry_run=args.dry_run, lalafo_only=args.lalafo_only)
 
 
 if __name__ == "__main__":
