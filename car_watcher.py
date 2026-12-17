@@ -455,6 +455,19 @@ def fetch_lalafo_api(params: dict, timeout: int = 20) -> list[dict]:
     raise last_err
 
 
+def build_lalafo_url(it: dict, fallback: str) -> str:
+    ad_url = (it.get("url") or "").strip()
+    if ad_url.startswith("/"):
+        return "https://lalafo.kg" + ad_url
+    if ad_url.startswith("http"):
+        return ad_url
+    ad_id = str(it.get("id") or "").strip()
+    if ad_id:
+        city_alias = (it.get("city_alias") or "kyrgyzstan").strip("/")
+        return f"https://lalafo.kg/{city_alias}/ads/id-{ad_id}"
+    return fallback
+
+
 def fetch_lalafo(cfg: dict, errors: list[str] | None = None) -> list[dict]:
     makes = cfg.get("makes", [])
     price_from = cfg.get("price_from", 200000)
@@ -500,9 +513,7 @@ def fetch_lalafo(cfg: dict, errors: list[str] | None = None) -> list[dict]:
         if year_val and year_val < year_from:
             continue
 
-        ad_url = it.get("url", "")
-        if ad_url.startswith("/"):
-            ad_url = "https://lalafo.kg" + ad_url
+        ad_url = build_lalafo_url(it, "https://lalafo.kg/kyrgyzstan/avtomobili-s-probegom")
 
         results.append(
             {
@@ -515,7 +526,7 @@ def fetch_lalafo(cfg: dict, errors: list[str] | None = None) -> list[dict]:
                 "city": it.get("city", ""),
                 "specs": "",
                 "description": "",
-                "url": ad_url or "https://lalafo.kg/kyrgyzstan/avtomobili-s-probegom",
+                "url": ad_url,
             }
         )
 
@@ -627,9 +638,7 @@ def fetch_lalafo_watches(cfg: dict, errors: list[str] | None = None) -> list[dic
                     continue
 
             seen_ids.add(ad_id)
-            ad_url = it.get("url", "")
-            if ad_url.startswith("/"):
-                ad_url = "https://lalafo.kg" + ad_url
+            ad_url = build_lalafo_url(it, fallback_url)
 
             specs = ""
             if cat_path and "prodazha-kvartir" in cat_path:
